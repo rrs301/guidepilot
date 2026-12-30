@@ -4,6 +4,10 @@ GuidePilot turns a goal into a step-by-step browser guide. It opens a real cloud
 
 Built with Next.js 16, React 19, TypeScript, Tailwind CSS, shadcn/ui, Drizzle ORM, Browserbase and Stagehand. CloudHike hosts the Postgres database, sign-in, file storage, AI models and voices.
 
+## Prompts used in the course
+
+Every Claude Code prompt from the course is in **[prompt.md](prompt.md)**, chapter by chapter and ready to copy: 43 prompts from the database to the Notion export. Use them to build the app yourself along with the video.
+
 ## Run it on your computer
 
 1. Install the packages:
