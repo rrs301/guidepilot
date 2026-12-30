@@ -60,3 +60,9 @@ export function parseTitle(value: unknown): { title: string } | { error: string 
   if (title.length > TITLE_MAX) return { error: `Keep the title under ${TITLE_MAX} characters.` };
   return { title };
 }
+
+/**
+ * A step is a draft until the live demo has seen it on the real page: then it has the page it
+ * happens on and a known action.
+ */
+export const isChecked = (step: { url: string | null; action: string }) => step.url !== null && step.action !== "other";

@@ -364,7 +364,8 @@ No prompts in this chapter: the front page, the direct uploads and the Vercel de
 
 ## After the course
 
-The code in this repo also has two updates made after the recording, so it differs a little from the videos:
+The code in this repo also has three updates made after the recording, so it differs a little from the videos:
 
 - A guide without a starting URL now finds its website by itself.
 - The voice teacher writes and speaks its answers while they are being made.
+- New steps are drafts, because the AI writes them without seeing the website. The live demo checks each step on the real page and corrects it with the real button names, and it can add a missing step or skip one that isn't needed.

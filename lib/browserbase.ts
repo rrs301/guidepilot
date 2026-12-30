@@ -6,7 +6,22 @@ import { and, asc, eq } from "drizzle-orm";
 import { db } from "@/lib/db";
 import { browserSessions, guides, steps } from "@/lib/db/schema";
 import { saveStepScreenshot } from "@/lib/screenshots";
+import { isChecked } from "@/lib/guide-meta";
 import { suggestStartUrl } from "@/lib/start-url";
+import {
+  addStepBefore,
+  canGrow,
+  type CheckedStep,
+  describePage,
+  missingName,
+  pageAddress,
+  removeStep,
+  type Review,
+  reviewStep,
+  saveCheckedStep,
+  type StepText,
+  type Target,
+} from "@/lib/step-check";
 
 /**
  * Stagehand ships only as an ES module, so it is loaded with import() when a session needs it
@@ -158,13 +173,20 @@ export type StepResult =
   | { ok: true; action: "act"; message: string }
   | Failure;
 
+/** How the step in the guide changed after it was compared with the live page. */
+type StepChange = { change?: "rewritten" | "added"; step?: CheckedStep };
+
 export type PreparedStep =
-  | { ok: true; kind: "navigate"; url: string }
-  | { ok: true; kind: "act"; plan: PlannedAction; name: string | null }
+  | ({ ok: true; kind: "navigate"; url: string } & StepChange)
+  | ({ ok: true; kind: "act"; plan: PlannedAction; name: string | null } & StepChange)
+  /** The page shows this step isn't needed; `removed` when it was also taken out of the guide. */
+  | { ok: true; kind: "skipped"; removed: boolean }
   | Failure;
 
 type StepContext = {
   guideId: string;
+  guide: { title: string; goal: string | null; language: string | null };
+  step: StepText & { id: string; position: number; checked: boolean; edited: boolean };
   instruction: string;
   browser: StagehandBrowser;
   stagehand: Awaited<ReturnType<Awaited<ReturnType<typeof getStagehand>>["Stagehand"]["create"]>>;
@@ -470,8 +492,16 @@ async function withStep<T>(
       providerSessionId: browserSessions.providerSessionId,
       status: browserSessions.status,
       guideId: guides.id,
+      guideTitle: guides.title,
+      goal: guides.description,
+      language: guides.language,
       title: steps.title,
       instruction: steps.description,
+      expectedResult: steps.expectedResult,
+      position: steps.position,
+      content: steps.content,
+      url: steps.url,
+      action: steps.action,
     })
     .from(browserSessions)
     .innerJoin(guides, eq(guides.id, browserSessions.guideId))
@@ -511,50 +541,248 @@ async function withStep<T>(
     } catch (err) {
       return { ok: false, status: 502, message: `Couldn't attach to the browser: ${reason(err)}` };
     }
-    return await work({ guideId: row.guideId, instruction, browser, stagehand });
+    return await work({
+      guideId: row.guideId,
+      guide: { title: row.guideTitle, goal: row.goal, language: row.language },
+      step: {
+        id: stepId,
+        position: row.position,
+        title: row.title,
+        instruction,
+        expectedResult: row.expectedResult,
+        checked: isChecked(row),
+        // Only the guide editor saves rich text: these are the user's own words.
+        edited: row.content !== null,
+      },
+      instruction,
+      browser,
+      stagehand,
+    });
   } finally {
     // Disconnect only: the keepAlive session stays open for the next step.
     await browser.disconnect().catch(() => {});
   }
 }
 
+/** The kind of action, for the steps table. */
+function actionOf(plan: PlannedAction) {
+  const method = plan.method?.toLowerCase() ?? "";
+  if (/fill|type|press/.test(method)) return "type" as const;
+  if (/select/.test(method)) return "select" as const;
+  if (/scroll/.test(method)) return "scroll" as const;
+  if (/hover/.test(method)) return "hover" as const;
+  return "click" as const;
+}
+
+/** The first action that does what the instruction says, or why there is none. */
+async function planAction({ stagehand }: StepContext, instruction: string): Promise<{ plan: PlannedAction } | Failure> {
+  try {
+    const {
+      data: [plan],
+    } = await stagehand.observe(instruction);
+    return plan ? { plan } : { ok: false, status: 422, message: "Couldn't find what this step uses on the page." };
+  } catch (err) {
+    return { ok: false, status: 422, message: `Couldn't find what this step uses: ${reason(err)}` };
+  }
+}
+
+const METHODS = {
+  click: "click",
+  type: "fill",
+  type_and_enter: "fill",
+  press_enter: "press",
+  select: "selectOptionFromDropdown",
+  scroll: "scrollIntoView",
+} as const;
+
+/** The review's target as an action for stagehand.act, or null when its element isn't on the page. */
+function planTarget(target: Target | undefined, xpaths: Record<string, string>, description: string): PlannedAction | null {
+  const xpath = target && xpaths[target.element];
+  if (!xpath || (["type", "type_and_enter", "select"].includes(target.action) && !target.value)) return null;
+  // A line break at the end of the text stands for pressing Enter (see doGuideStep).
+  const text = target.value.trimEnd();
+  const value = target.action === "press_enter" ? "Enter" : target.action === "type_and_enter" ? `${text}\n` : text;
+  return {
+    // The words inside an element are its text node: act on the element.
+    selector: `xpath=${xpath.replace(/\/text\(\)(\[\d+\])?$/, "")}`,
+    description,
+    method: METHODS[target.action],
+    arguments: target.action === "click" || target.action === "scroll" ? [] : [value],
+  };
+}
+
+type Reviewed = Review & { plan: PlannedAction | null };
+
+/** Reads the open page and compares the step with it. */
+async function reviewOnPage(ctx: StepContext, canAdd: boolean, notFound = false): Promise<Reviewed> {
+  try {
+    const page = await ctx.browser.context.activePage();
+    if (!page) return { decision: "keep", plan: null };
+    await page.waitForLoadState("domcontentloaded", 5000).catch(() => {});
+    const [snapshot, url, title, all] = await Promise.all([
+      page.snapshot(),
+      page.url(),
+      page.title(),
+      db
+        .select({ id: steps.id, title: steps.title, instruction: steps.description, url: steps.url })
+        .from(steps)
+        .where(eq(steps.guideId, ctx.guideId))
+        .orderBy(asc(steps.position)),
+    ]);
+    const input = {
+      guide: ctx.guide,
+      steps: all,
+      step: ctx.step,
+      page: {
+        url: pageAddress(url) ?? url,
+        title,
+        content: describePage(snapshot.formattedTree, `${ctx.step.title} ${ctx.step.instruction}`),
+      },
+      canAdd: canAdd && !ctx.step.checked && canGrow(all.length),
+      notFound,
+    };
+    // Most steps are right, and a quick look is enough for that. A change needs a longer look, which
+    // starts at the same time so nobody has to wait for both.
+    const careful = notFound || !(ctx.step.checked || ctx.step.edited) ? reviewStep({ ...input, careful: true }) : null;
+    const quick = notFound ? null : await reviewStep(input);
+    const unnamed = (r: Review) =>
+      r.decision === "keep" ? missingName(ctx.step.instruction, r.target, input.page.content) : null;
+    let review = careful && (quick?.decision !== "keep" || unnamed(quick)) ? await careful : (quick ?? { decision: "keep" as const });
+    const useName = careful && unnamed(review);
+    if (useName && review.decision === "keep") {
+      const renamed = await reviewStep({ ...input, useName });
+      // Only the words change: what the step does was already right.
+      if (renamed.decision === "rewrite") review = { ...renamed, opens: false, target: review.target };
+    }
+    if (review.decision === "skip") return { ...review, plan: null };
+    const words = "instruction" in review ? review.instruction : ctx.step.instruction;
+    return { ...review, plan: planTarget(review.target, snapshot.xpathMap, words) };
+  } catch (err) {
+    // The step still runs as it was written.
+    console.error("Failed to read the page for a step", err);
+    return { decision: "keep", plan: null };
+  }
+}
+
+/** Whether an address exists, when it is on the website that is open now. */
+async function checkAddress(browser: StagehandBrowser, url: string): Promise<"works" | "missing" | "unknown"> {
+  try {
+    const page = await browser.context.activePage();
+    if (!page || new URL(await page.url()).origin !== new URL(url).origin) return "unknown";
+    const status = await page.evaluate(
+      (address: string) =>
+        fetch(address, { method: "HEAD", signal: AbortSignal.timeout(3000) })
+          .then((res) => res.status)
+          .catch(() => 0),
+      url,
+    );
+    return status === 404 || status === 410 ? "missing" : "works";
+  } catch {
+    return "unknown";
+  }
+}
+
+type Ready = ({ url: string } | { plan: PlannedAction }) & Pick<StepChange, "change"> & { text?: StepText };
+
 /**
- * Gets a step ready before the voice teacher explains it: finds the element it acts on,
- * rings it in blue in the live browser, and answers the planned action and the element's name.
- * A step that opens a web address needs no element. For practice (`variant: "practice"`) the
- * element gets a dashed blue box with an arrow instead of the demo's ring and cursor.
+ * Finds what a step does on the open page, and corrects a step that doesn't fit the page. The check
+ * also picks the element; only when it can't, Stagehand searches the whole page, which takes longer.
+ * Words the user wrote in the editor stay as they are.
+ */
+async function resolveStep(ctx: StepContext, canAdd: boolean): Promise<Ready | "skip" | Failure> {
+  const address = findUrl(ctx.step.instruction);
+  const attempt = async (review: Reviewed): Promise<Ready | "skip" | Failure> => {
+    if (review.decision === "skip") {
+      // Someone who follows the guide still has to open the website, even though the demo is there already.
+      return address && ctx.step.position === 1 ? { url: address } : "skip";
+    }
+    const change = !("title" in review)
+      ? {}
+      : ({
+          change: review.decision === "rewrite" ? "rewritten" : "added",
+          text: { title: review.title, instruction: review.instruction, expectedResult: review.expectedResult },
+        } as const);
+    const instruction = "title" in review ? review.instruction : ctx.step.instruction;
+    const url = findUrl(instruction);
+    // Typing an address into a field is not opening it.
+    if (url && review.opens !== false) return { url, ...change };
+    if (review.plan) return { plan: review.plan, ...change };
+    // Opening something without its address can't be done.
+    if (review.decision !== "keep" && !review.target) return { ok: false, status: 422, message: "Couldn't find what this step uses on the page." };
+    const found = await planAction(ctx, instruction);
+    return "ok" in found ? found : { ...found, ...change };
+  };
+
+  // An address on the website that is open can be tried from the page: it needs no other check.
+  const known = address ? await checkAddress(ctx.browser, address) : null;
+  if (address && known === "works") return { url: address };
+
+  const first = await attempt(await reviewOnPage(ctx, canAdd, known === "missing"));
+  if (first === "skip" || !("ok" in first) || ctx.step.edited) return first;
+  // Nothing on the page fits: say so, and let the step be written once more.
+  const second = await attempt(await reviewOnPage(ctx, canAdd, true));
+  return second === "skip" || !("ok" in second) ? second : first;
+}
+
+/**
+ * Gets a step ready before the voice teacher explains it: compares it with the live page and
+ * corrects it (see lib/step-check.ts), finds the element it acts on, rings it in blue in the live
+ * browser, and answers the planned action and the element's name. A step that opens a web address
+ * needs no element. For practice (`variant: "practice"`) the element gets a dashed blue box with an
+ * arrow instead of the demo's ring and cursor. `canAdd` false keeps it from adding another step.
  */
 export function prepareGuideStep(
   userId: string,
   sessionId: string,
   stepId: string,
-  { variant = "demo" }: { variant?: RingVariant } = {},
+  { variant = "demo", canAdd = true }: { variant?: RingVariant; canAdd?: boolean } = {},
 ): Promise<PreparedStep> {
-  return withStep<PreparedStep>(userId, sessionId, stepId, async ({ instruction, browser, stagehand }) => {
+  return withStep<PreparedStep>(userId, sessionId, stepId, async (ctx) => {
+    const { browser, guideId, step } = ctx;
     await stopPractice(browser);
-    const url = findUrl(instruction);
-    if (url) return { ok: true, kind: "navigate", url };
 
-    let plan: PlannedAction | undefined;
-    try {
-      ({
-        data: [plan],
-      } = await stagehand.observe(instruction));
-    } catch (err) {
-      return { ok: false, status: 422, message: `Couldn't find what this step uses: ${reason(err)}` };
+    const ready = await resolveStep(ctx, canAdd);
+    if (ready === "skip") {
+      // A step nobody has seen work yet was only a guess, so the guide is better without it.
+      const removed = !step.checked && !step.edited;
+      if (removed) await removeStep(guideId, stepId);
+      return { ok: true, kind: "skipped", removed };
     }
-    if (!plan) return { ok: false, status: 422, message: "Couldn't find what this step uses on the page." };
+    if ("ok" in ready) return ready;
+
+    const page = await browser.context.activePage();
+    const found =
+      "url" in ready
+        ? { url: pageAddress(ready.url), action: "navigate" as const, selector: null }
+        : { url: pageAddress((await page?.url()) ?? ""), action: actionOf(ready.plan), selector: ready.plan.selector };
+    const changed: StepChange = {};
+    try {
+      if (ready.text && ready.change === "added") {
+        const added = await addStepBefore(guideId, stepId, ready.text, found);
+        if (!added) return { ok: false, status: 404, message: "Step not found." };
+        Object.assign(changed, { change: "added", step: added });
+      } else if (!step.checked || ready.text) {
+        await saveCheckedStep(guideId, stepId, found, ready.text);
+        if (ready.text) {
+          Object.assign(changed, { change: "rewritten", step: { id: stepId, position: step.position, ...ready.text } });
+        }
+      }
+    } catch (err) {
+      console.error("Failed to save the checked step", err);
+      return { ok: false, status: 502, message: "Couldn't save the corrected step. Please try again." };
+    }
+
+    if ("url" in ready) return { ok: true, kind: "navigate", url: ready.url, ...changed };
 
     let name: string | null = null;
     try {
-      const page = await browser.context.activePage();
       const art = await overlayArt(variant === "practice" ? "arrow.svg" : "cursor.svg");
-      if (page) name = await page.evaluate(drawRing, { selector: plan.selector, id: RING_ID, variant, art });
+      if (page) name = await page.evaluate(drawRing, { selector: ready.plan.selector, id: RING_ID, variant, art });
     } catch (err) {
       // The step still works without the ring.
       console.error("Failed to ring the element", err);
     }
-    return { ok: true, kind: "act", plan, name: name || null };
+    return { ok: true, kind: "act", plan: ready.plan, name: name || null, ...changed };
   });
 }
 
@@ -579,10 +807,13 @@ export function runGuideStep(
   });
 }
 
+/** What Stagehand says when a planned element is no longer on the page. */
+const GONE = /could not find an element/i;
+
 /** The step itself: opens its web address, or does its action. */
 async function doGuideStep({ instruction, browser, stagehand }: StepContext, plan?: PlannedAction): Promise<StepResult> {
   await stopPractice(browser);
-  const url = findUrl(instruction);
+  const url = plan ? null : findUrl(instruction);
   if (url) {
     try {
       const page = await browser.context.activePage();
@@ -599,10 +830,16 @@ async function doGuideStep({ instruction, browser, stagehand }: StepContext, pla
       const page = await browser.context.activePage();
       await page?.evaluate(removeRing, { id: RING_ID }).catch(() => {});
     }
-    const { data } = plan ? await stagehand.act(plan) : await stagehand.act(instruction);
+    // Text that ends with a line break is typed and then sent with Enter.
+    const enter = plan?.method === "fill" && !!plan.arguments?.[0]?.endsWith("\n");
+    const action = plan && enter ? { ...plan, arguments: [plan.arguments![0].trimEnd()] } : plan;
+    let { data } = action ? await stagehand.act(action) : await stagehand.act(instruction);
+    // The page rebuilt itself after the step was prepared, so nothing was done yet: look again.
+    if (action && !data.success && GONE.test(data.message ?? "")) ({ data } = await stagehand.act(instruction));
     if (!data.success) {
       return { ok: false, status: 422, message: `Couldn't do this step: ${data.message || "no matching element on the page."}` };
     }
+    if (enter) await (await browser.context.activePage())?.keyPress("Enter");
     return { ok: true, action: "act", message: data.actionDescription || data.message };
   } catch (err) {
     return { ok: false, status: 422, message: `Couldn't do this step: ${reason(err)}` };

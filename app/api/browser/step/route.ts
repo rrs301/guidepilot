@@ -63,9 +63,11 @@ async function speakHint(hint: string, speaker: Speaker) {
 
 /**
  * One step of the guide in its running browser.
- * Body: { sessionId, stepId, prepare?, plan?, practice?, speak?, speed? }
+ * Body: { sessionId, stepId, prepare?, canAdd?, plan?, practice?, speak?, speed? }
  * - prepare: true finds the element the step uses and rings it, without acting. With practice: true
- *   the element gets practice's dashed box instead.
+ *   the element gets practice's dashed box instead. The step is first compared with the live page:
+ *   the answer has `change` and the saved `step` when it was rewritten, or when a missing step was
+ *   added in front of it (not with canAdd: false), and kind "skipped" when it isn't needed.
  * - practice: true (without prepare) waits for the learner to click in the live browser and checks
  *   the click against the prepared `plan`. Answers { result: "correct", message },
  *   { result: "wrong", clicked, hint, audio? } or { result: "waiting" } when nothing was clicked yet.
@@ -78,7 +80,7 @@ export async function POST(request: Request) {
   if (!user) return error("Please sign in again.", 401);
 
   const body = await request.json().catch(() => null);
-  const { sessionId, stepId, prepare, plan, practice } = body ?? {};
+  const { sessionId, stepId, prepare, plan, practice, canAdd } = body ?? {};
   if (typeof sessionId !== "string" || !UUID_RE.test(sessionId)) return error("Browser session not found.", 404);
   if (typeof stepId !== "string" || !UUID_RE.test(stepId)) return error("Step not found.", 404);
   const parsedPlan = plan === undefined || plan === null ? null : PlanSchema.safeParse(plan);
@@ -97,7 +99,10 @@ export async function POST(request: Request) {
     }
 
     const result = prepare
-      ? await prepareGuideStep(user.id, sessionId, stepId, { variant: practice ? "practice" : "demo" })
+      ? await prepareGuideStep(user.id, sessionId, stepId, {
+          variant: practice ? "practice" : "demo",
+          canAdd: canAdd !== false,
+        })
       : await runGuideStep(user.id, sessionId, stepId, parsedPlan?.data);
     if (!result.ok) return error(result.message, result.status);
     return NextResponse.json(result);

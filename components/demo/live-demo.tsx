@@ -18,6 +18,7 @@ import {
   Play,
   Power,
   RotateCcw,
+  Sparkles,
   Undo2,
   WifiOff,
 } from "lucide-react";
@@ -48,7 +49,18 @@ type Session = { id: string; liveViewUrl: string; startUrl: string; expiresAt: s
 
 type PlannedAction = { selector: string; description: string; method?: string; arguments?: string[] };
 /** The step route's answer to prepare: the element is found and ringed, nothing is done yet. */
-type Prepared = { kind: "navigate"; url: string } | { kind: "act"; plan: PlannedAction; name: string | null };
+type Prepared = (
+  | { kind: "navigate"; url: string }
+  | { kind: "act"; plan: PlannedAction; name: string | null }
+  /** The live page shows that this step isn't needed. */
+  | { kind: "skipped"; removed: boolean }
+) & {
+  /** The step was corrected from the live page, or `step` was added in front of it. */
+  change?: "rewritten" | "added";
+  step?: DemoStep;
+};
+/** A step that is ready to be explained and done. */
+type ReadyStep = { step: DemoStep; prepared: Exclude<Prepared, { kind: "skipped" }> };
 type StepAnswer = { action: "navigate" | "act"; message: string; url?: string };
 /** The step route's answer to practice: what the learner clicked in the live browser. */
 type PracticeAnswer =
@@ -85,7 +97,7 @@ function stopSession(sessionId: string) {
 
 export function LiveDemo({
   guide,
-  steps,
+  steps: savedSteps,
   speakingSpeed,
 }: {
   guide: { id: string; title: string; sourceUrl: string | null };
@@ -93,9 +105,20 @@ export function LiveDemo({
   /** The speed saved in Settings; the demo can change it for itself. */
   speakingSpeed: number;
 }) {
+  /** The guide's steps; the live page can correct, add or remove some while the demo runs. */
+  const [steps, setStepsState] = useState(savedSteps);
+  const stepsRef = useRef(savedSteps);
+  /** What the live page changed, by step. */
+  const [changes, setChanges] = useState<Record<string, "rewritten" | "added">>({});
   const [phase, setPhase] = useState<Phase>("idle");
   const [session, setSession] = useState<Session | null>(null);
-  const [current, setCurrent] = useState(0);
+  const [current, setCurrentState] = useState(0);
+  /** The same number for code that runs across several steps. */
+  const currentRef = useRef(0);
+  const setCurrent = useCallback((index: number) => {
+    currentRef.current = index;
+    setCurrentState(index);
+  }, []);
   const [stepStates, setStepStates] = useState<Record<string, StepState>>({});
   const [notice, setNotice] = useState<string | null>(null);
   const [address, setAddress] = useState(guide.sourceUrl ?? "");
@@ -165,11 +188,19 @@ export function LiveDemo({
     onSpoken: keepLine,
   });
   const { speak, stop: stopTeacher, note, say, voice } = teacher;
+  /** True after a missing step was added, until the guide's own next step is ready. */
+  const justAddedRef = useRef(false);
   /** Changes on every pause, so a step that is still getting ready can tell it should stop. */
   const pauseTokenRef = useRef(0);
 
   const setStepState = (id: string, value: StepState) =>
     setStepStates((prev) => ({ ...prev, [id]: value }));
+
+  /** Steps are numbered by their place, so adding or removing one renumbers the rest. */
+  const setSteps = useCallback((next: DemoStep[]) => {
+    stepsRef.current = next.map((s, i) => ({ ...s, position: i + 1 }));
+    setStepsState(stepsRef.current);
+  }, []);
 
   /**
    * Loads the captured steps of a session (or, without one, the guide's latest session).
@@ -295,23 +326,82 @@ export function LiveDemo({
   );
 
   /**
+   * Gets the step at `index` ready: the server compares it with the live page, corrects it and
+   * finds its element. A missing step can come first, and one that isn't needed is passed over.
+   * Answers null when it failed or has to stop, and "none" when no step is left.
+   */
+  const prepareStep = useCallback(
+    async (
+      index: number,
+      sessionId: string,
+      { practice = false, signal, live }: { practice?: boolean; signal?: AbortSignal; live: () => boolean },
+    ): Promise<ReadyStep | "none" | null> => {
+      for (let at = index; at < stepsRef.current.length; ) {
+        const step = stepsRef.current[at];
+        setCurrent(at);
+        setStepState(step.id, { state: "running" });
+        const prepared = await callStep<Prepared>(
+          step.id,
+          { sessionId, prepare: true, practice, canAdd: !justAddedRef.current },
+          signal,
+        );
+        const stopped = !live();
+        if (!prepared) {
+          if (stopped) setStepState(step.id, { state: "pending" });
+          return null;
+        }
+
+        // The guide has changed on the server, so the list follows even when the demo was paused.
+        if (prepared.kind === "skipped") {
+          if (prepared.removed) {
+            setSteps(stepsRef.current.filter((s) => s.id !== step.id));
+          } else {
+            setStepState(step.id, { state: "done", message: "This step wasn’t needed on this page." });
+            at++;
+          }
+          if (stopped) {
+            setCurrent(Math.min(at, Math.max(0, stepsRef.current.length - 1)));
+            return null;
+          }
+          continue;
+        }
+        let ready = step;
+        if (prepared.step && prepared.change) {
+          ready = prepared.step;
+          const { change } = prepared;
+          setChanges((prev) => ({ ...prev, [ready.id]: change }));
+          const next = [...stepsRef.current];
+          next.splice(at, change === "added" ? 0 : 1, ready);
+          setSteps(next);
+          if (change === "added") setStepState(step.id, { state: "pending" });
+        }
+        // One missing step at a time: the step after an added one must be the guide's own.
+        justAddedRef.current = prepared.change === "added";
+        if (stopped) {
+          setStepState(ready.id, { state: "pending" });
+          return null;
+        }
+        setStepState(ready.id, { state: "running" });
+        return { step: ready, prepared };
+      }
+      setCurrent(Math.max(0, stepsRef.current.length - 1));
+      return "none";
+    },
+    [callStep, setSteps, setCurrent],
+  );
+
+  /**
    * Runs one step with the voice teacher; returns false when the demo has to stop.
-   * The element is found and ringed first, then the teacher explains the step, and the
-   * browser acts the moment the element's name has been said.
+   * The step is checked on the live page and its element ringed first, then the teacher explains
+   * the step, and the browser acts the moment the element's name has been said.
    */
   const runStep = useCallback(
     async (index: number, sessionId: string) => {
-      const step = steps[index];
       const pauseToken = pauseTokenRef.current;
-      setCurrent(index);
-      setStepState(step.id, { state: "running" });
-
-      const prepared = await callStep<Prepared>(step.id, { sessionId, prepare: true });
-      if (!prepared) return false;
-      if (pauseToken !== pauseTokenRef.current) {
-        setStepState(step.id, { state: "pending" });
-        return false;
-      }
+      const ready = await prepareStep(index, sessionId, { live: () => pauseToken === pauseTokenRef.current });
+      if (ready === "none") return true;
+      if (!ready) return false;
+      const { step, prepared } = ready;
 
       // `run.result` is set when the teacher reaches the cue and the browser starts acting.
       const run: { result?: Promise<StepAnswer | null> } = {};
@@ -342,7 +432,7 @@ export function LiveDemo({
       await said;
       return true;
     },
-    [steps, callStep, speak, loadCaptured],
+    [prepareStep, callStep, speak, loadCaptured],
   );
 
   const play = useCallback(
@@ -351,19 +441,20 @@ export function LiveDemo({
       setPhase("playing");
       setNotice(null);
 
-      for (let i = from; i < steps.length; i++) {
+      for (let i = from; i < stepsRef.current.length; i = currentRef.current) {
         if (!(await runStep(i, sessionId))) {
           // runStep already moved to "ended" when the session is gone.
           if (activeIdRef.current) setPhase("paused");
           playingRef.current = false;
           return;
         }
-        if (i === steps.length - 1) {
+        if (currentRef.current >= stepsRef.current.length - 1) {
           playingRef.current = false;
           setPhase("finished");
           return;
         }
-        setCurrent(i + 1);
+        // Steps that weren't needed have been passed over, so go on from the one that ran.
+        setCurrent(currentRef.current + 1);
         if (playingRef.current) await sleep(STEP_PAUSE_MS);
         if (!playingRef.current) {
           if (activeIdRef.current) setPhase("paused");
@@ -371,7 +462,7 @@ export function LiveDemo({
         }
       }
     },
-    [steps.length, runStep],
+    [runStep, setCurrent],
   );
 
   /**
@@ -382,24 +473,19 @@ export function LiveDemo({
    */
   const practiceStep = useCallback(
     async (index: number, sessionId: string) => {
-      const step = steps[index];
       const token = practiceTokenRef.current;
       const live = () => token === practiceTokenRef.current;
       const controller = new AbortController();
       practiceAbortRef.current = controller;
       const { signal } = controller;
 
-      setCurrent(index);
       setPractice(null);
-      setStepState(step.id, { state: "running" });
 
-      // Finds the element and puts the dashed blue box around it.
-      const prepared = await callStep<Prepared>(step.id, { sessionId, prepare: true, practice: true }, signal);
-      if (!live()) {
-        setStepState(step.id, { state: "pending" });
-        return false;
-      }
-      if (!prepared) return false;
+      // Checks the step on the live page and puts the dashed blue box around its element.
+      const ready = await prepareStep(index, sessionId, { practice: true, signal, live });
+      if (ready === "none") return true;
+      if (!ready) return false;
+      const { step, prepared } = ready;
 
       if (prepared.kind === "navigate") {
         const result = await callStep<StepAnswer>(step.id, { sessionId }, signal);
@@ -442,7 +528,7 @@ export function LiveDemo({
         }
       }
     },
-    [steps, callStep, note, say, voice, loadCaptured],
+    [prepareStep, callStep, note, say, voice, loadCaptured],
   );
 
   /** Practises the steps one by one, from `from`, until the last is done or practice stops. */
@@ -454,22 +540,22 @@ export function LiveDemo({
       setPhase("practicing");
       setNotice(null);
 
-      for (let i = from; i < steps.length; i++) {
+      for (let i = from; i < stepsRef.current.length; i = currentRef.current) {
         if (!(await practiceStep(i, sessionId))) {
           // Stopped on purpose: whoever stopped it has set the phase.
           if (activeIdRef.current && token === practiceTokenRef.current) setPhase("paused");
           return;
         }
-        if (i === steps.length - 1) {
+        if (currentRef.current >= stepsRef.current.length - 1) {
           setPhase("finished");
           return;
         }
-        setCurrent(i + 1);
+        setCurrent(currentRef.current + 1);
         await sleep(STEP_PAUSE_MS);
         if (token !== practiceTokenRef.current) return;
       }
     },
-    [steps.length, practiceStep, stopPracticing, stopTeacher],
+    [practiceStep, stopPracticing, stopTeacher, setCurrent],
   );
 
   function chooseMode(next: Mode) {
@@ -511,13 +597,15 @@ export function LiveDemo({
       setPhase("paused");
       return;
     }
-    if (index === steps.length - 1) {
+    // Steps can have been added or passed over: go on from the one that was shown.
+    if (currentRef.current >= stepsRef.current.length - 1) {
       setPhase("finished");
       return;
     }
+    const shown = currentRef.current;
     await sleep(STEP_PAUSE_MS);
     if (!activeIdRef.current || token !== practiceTokenRef.current) return;
-    void practiceFrom(index + 1, session.id);
+    void practiceFrom(shown + 1, session.id);
   }
 
   // Begin practice when the browser is ready and nothing else is running.
@@ -537,6 +625,8 @@ export function LiveDemo({
     setInControl(false);
     setStepStates({});
     setCurrent(0);
+    setChanges({});
+    justAddedRef.current = false;
     autoPracticeRef.current = mode === "practice";
 
     const res = await fetch("/api/browser", {
@@ -591,10 +681,10 @@ export function LiveDemo({
     setNotice(null);
     const ok = await runStep(current, session.id);
     if (!activeIdRef.current) return;
-    const isLast = current === steps.length - 1;
+    const isLast = currentRef.current >= stepsRef.current.length - 1;
     if (ok && isLast) setPhase("finished");
     else {
-      if (ok) setCurrent(current + 1);
+      if (ok) setCurrent(currentRef.current + 1);
       setPhase("paused");
     }
   }
@@ -730,6 +820,12 @@ export function LiveDemo({
                         {s.title}
                       </span>
                     </div>
+                    {changes[s.id] && (
+                      <p className="mt-1 flex items-center gap-1 pl-10 text-xs font-medium text-brand-blue">
+                        <Sparkles className="h-3 w-3" />
+                        {changes[s.id] === "added" ? "Added from the live page" : "Corrected from the live page"}
+                      </p>
+                    )}
                     {isCurrent && (s.instruction || s.expectedResult) && (
                       <div className="mt-1.5 space-y-1.5 pl-10 text-sm text-gray-600">
                         {s.instruction && <p>{s.instruction}</p>}

@@ -123,6 +123,7 @@ export async function POST(request: Request) {
             `Write between ${STEPS_MIN} and ${STEPS_MAX} steps, in the order they are done.`,
             "Each step has one browser action only (open a page, click, type, select, scroll or wait). Never put two actions in one instruction.",
             "Write instructions in plain words, naming visible labels, not CSS selectors or code.",
+            "You can't see the website. Name a label only when you are sure of it; otherwise say what the element does. Never offer a choice of labels. Give web addresses complete and correct. Never use the browser's own buttons, such as back or reload, don't write steps that only wait, and stay on the website: no steps with downloaded files or other apps.",
             "The expected result says what appears on screen when the step worked.",
             `Write the title and every step in ${language.name} (language code "${language.id}").`,
             `Level: ${level.name}. ${LEVEL_HINTS[level.id]}`,

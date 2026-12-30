@@ -70,6 +70,8 @@ export async function getGuideWithSteps(userId: string, id: string) {
       instruction: steps.description,
       content: steps.content,
       expectedResult: steps.expectedResult,
+      url: steps.url,
+      action: steps.action,
     })
     .from(steps)
     .where(eq(steps.guideId, guide.id))
@@ -126,7 +128,6 @@ export async function createGeneratedGuide(
           title: step.title,
           description: step.instruction,
           expectedResult: step.expectedResult,
-          url: i === 0 ? input.sourceUrl : null,
         })),
       )
       .returning({

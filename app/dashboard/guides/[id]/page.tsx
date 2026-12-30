@@ -3,9 +3,9 @@ import Image from "next/image";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { Suspense } from "react";
-import { ArrowLeft, ExternalLink, Link2, MonitorPlay, PenLine } from "lucide-react";
+import { ArrowLeft, ExternalLink, Info, Link2, MonitorPlay, PenLine } from "lucide-react";
 import { requireUser } from "@/lib/auth/session";
-import { GUIDE_LEVELS, appFor, statusLabel } from "@/lib/guide-meta";
+import { GUIDE_LEVELS, appFor, statusLabel, isChecked } from "@/lib/guide-meta";
 import { coverFor, getGuideWithSteps } from "@/lib/guides";
 import { LANGUAGES } from "@/lib/settings-options";
 
@@ -37,6 +37,8 @@ async function Guide({ params }: { params: Promise<{ id: string }> }) {
   if (!guide) notFound();
 
   const app = appFor(guide.title);
+  // The user's own words from the editor aren't drafts.
+  const unchecked = guide.steps.filter((s) => !isChecked(s) && !s.content).length;
   const language = LANGUAGES.find((l) => l.id === guide.language)?.name;
   const level = GUIDE_LEVELS.find((l) => l.id === guide.level)?.name;
   const tags = [statusLabel[guide.status], language, level].filter(Boolean);
@@ -116,6 +118,17 @@ async function Guide({ params }: { params: Promise<{ id: string }> }) {
         <h2 id="steps-title" className="text-2xl font-bold tracking-tight text-foreground">
           Steps <span className="font-normal text-gray-400">· {guide.steps.length}</span>
         </h2>
+        {unchecked > 0 && (
+          <p className="mt-3 flex gap-2 rounded-xl bg-amber-50 px-4 py-3 text-[15px] text-amber-800">
+            <Info className="mt-0.5 h-5 w-5 shrink-0" />
+            <span>
+              <span className="font-semibold">
+                {unchecked === guide.steps.length ? "Draft steps. " : `${unchecked} of ${guide.steps.length} steps are drafts. `}
+              </span>
+              They were written without seeing the website. The live demo checks each one on the real page and corrects it.
+            </span>
+          </p>
+        )}
 
         {guide.steps.length === 0 ? (
           <div className="mt-5 flex flex-col items-center rounded-3xl border border-dashed border-border bg-muted/60 px-6 py-10 text-center">
