@@ -1,16 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-
-export type NarrationWord = { word: string; start: number; end: number };
-type Span = { start: number; end: number };
-export type Narration = {
-  text: string;
-  audio: string;
-  words: NarrationWord[];
-  /** First and last word of the target's name, when it is heard. */
-  spoken: Span | null;
-};
+import { type Clip, openSpeech, SpeechLine } from "@/components/demo/speech-line";
+import type { TimedWord, WordSpan } from "@/lib/speech-events";
 
 /** One line of the conversation: a step explanation, a question or an answer. */
 export type ChatMessage = {
@@ -18,8 +10,10 @@ export type ChatMessage = {
   role: "you" | "teacher";
   text: string;
   /** Step explanations: when each word is said, and where the element's name is. */
-  words?: NarrationWord[];
-  spoken?: Span | null;
+  words?: TimedWord[];
+  spoken?: WordSpan | null;
+  /** The text after `words`: sentences whose times aren't known yet. */
+  rest?: string;
   error?: boolean;
 };
 
@@ -49,7 +43,7 @@ function splitSentences(text: string): Sentence[] {
 }
 
 /** When each sentence begins in the clip, from the narration's word timings; null if they don't line up. */
-function startsFromWords(text: string, parts: Sentence[], words: NarrationWord[]) {
+function startsFromWords(text: string, parts: Sentence[], words: TimedWord[]) {
   const offsets: number[] = [];
   let cursor = 0;
   for (const { word } of words) {
@@ -71,7 +65,7 @@ function startsFromWords(text: string, parts: Sentence[], words: NarrationWord[]
  * timings; answers, which have none, place sentences by their share of the text. `tick` runs
  * on every frame; `end` answers the sentences heard so far (a line cut short keeps only those).
  */
-function followSentences(audio: HTMLAudioElement, text: string, words?: NarrationWord[]) {
+function followSentences(audio: HTMLAudioElement, text: string, words?: TimedWord[]) {
   const parts = splitSentences(text);
   const fromWords = words?.length ? startsFromWords(text, parts, words) : null;
   const heard: { at: number; clip: number }[] = [];
@@ -163,7 +157,7 @@ export function useVoiceTeacher({
   const stepIndexRef = useRef(stepIndex);
   const nextIdRef = useRef(0);
   /** One request per step, target and speed, shared by replays. */
-  const cacheRef = useRef(new Map<string, Promise<Narration | null>>());
+  const cacheRef = useRef(new Map<string, SpeechLine>());
   /** The explanation's audio. */
   const audioRef = useRef<HTMLAudioElement | null>(null);
   /** Ends the explanation that is playing, so the promise of speak() settles. */
@@ -177,6 +171,8 @@ export function useVoiceTeacher({
   const waitersRef = useRef<(() => void)[]>([]);
   /** Stops the spoken answer that is playing. */
   const endAnswerRef = useRef<(() => void) | null>(null);
+  /** Counts the questions, so one that was interrupted doesn't change the newer one's status. */
+  const questionRef = useRef(0);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const unmountedRef = useRef(false);
   /** Measures what is heard: the teacher's voice, and the microphone while the learner speaks. */
@@ -262,6 +258,10 @@ export function useVoiceTeacher({
     if (sentences.length) onSpokenRef.current?.({ audio, sentences });
   }, []);
 
+  const updateMessage = useCallback((id: number, change: Partial<ChatMessage>) => {
+    setMessages((prev) => prev.map((m) => (m.id === id ? { ...m, ...change } : m)));
+  }, []);
+
   const addMessage = useCallback((message: Omit<ChatMessage, "id">) => {
     const id = ++nextIdRef.current;
     setMessages((prev) => [...prev, { ...message, id }]);
@@ -298,26 +298,102 @@ export function useVoiceTeacher({
   const load = useCallback((stepId: string, target: string | null) => {
     const speed = speedRef.current;
     const key = `${stepId}|${target ?? ""}|${speed}`;
-    let pending = cacheRef.current.get(key);
-    if (!pending) {
-      pending = fetch("/api/voice/narration", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ stepId, target, speed }),
-      })
-        .then(async (res) => {
-          if (!res.ok) throw new Error();
-          return (await res.json()) as Narration;
-        })
-        .catch(() => {
-          // Let a later play try again.
-          cacheRef.current.delete(key);
-          return null;
-        });
-      cacheRef.current.set(key, pending);
-    }
-    return pending;
+    const cached = cacheRef.current.get(key);
+    // A line that failed is asked for again.
+    if (cached && !(cached.done && cached.clips.length === 0)) return cached;
+    const line = openSpeech("/api/voice/narration", { stepId, target, speed }, "I couldn’t explain this step.");
+    cacheRef.current.set(key, line);
+    return line;
   }, []);
+
+  /**
+   * Plays a line's sentences one after another, each as soon as it has arrived. `finished` settles
+   * when the last one has been said, or after `end()`. With `waits`, the line pauses while a
+   * question is asked or answered.
+   */
+  const playLine = useCallback(
+    (
+      line: SpeechLine,
+      {
+        waits = false,
+        onStart,
+        onTick,
+      }: {
+        waits?: boolean;
+        /** The first sentence is heard. */
+        onStart?: () => void;
+        /** On every frame: the sentence being said and the seconds into it (Infinity once it is over). */
+        onTick?: (clipIndex: number, seconds: number) => void;
+      },
+    ) => {
+      let over = false;
+      let started = false;
+      let endClip: (() => void) | null = null;
+
+      const playClip = async (clip: Clip, index: number) => {
+        const audio = playBase64(clip.audio);
+        const unmeasure = await measureAudio(audio);
+        if (waits) await waitForTurn();
+        if (over) return unmeasure();
+
+        await new Promise<void>((resolve) => {
+          const heard = followSentences(audio, clip.text, clip.words);
+          let frame = 0;
+          const follow = () => {
+            heard.tick();
+            onTick?.(index, audio.currentTime);
+            frame = requestAnimationFrame(follow);
+          };
+          const done = () => {
+            endClip = null;
+            cancelAnimationFrame(frame);
+            audio.onended = audio.onerror = audio.onplaying = null;
+            audio.pause();
+            if (audioRef.current === audio) audioRef.current = null;
+            report(clip.audio, heard.end());
+            unmeasure();
+            resolve();
+          };
+          endClip = done;
+          audio.onended = () => {
+            onTick?.(index, Infinity);
+            done();
+          };
+          audio.onerror = done;
+          audio.onplaying = () => {
+            if (!started) onStart?.();
+            started = true;
+            cancelAnimationFrame(frame);
+            follow();
+          };
+          if (waits) audioRef.current = audio;
+          // A question can pause the sentence before it starts; release() then plays it.
+          audio.play().catch(() => {
+            if (!(waits && holdRef.current > 0)) done();
+          });
+        });
+      };
+
+      let settle!: () => void;
+      const finished = new Promise<void>((resolve) => (settle = resolve));
+      void (async () => {
+        for (let i = 0; !over; i++) {
+          await line.until(() => line.done || i < line.clips.length);
+          if (over || i >= line.clips.length) break;
+          await playClip(line.clips[i], i);
+        }
+        settle();
+      })();
+
+      const end = () => {
+        over = true;
+        endClip?.();
+        settle();
+      };
+      return { finished, end };
+    },
+    [measureAudio, waitForTurn, report],
+  );
 
   const stop = useCallback(() => {
     tokenRef.current++;
@@ -351,141 +427,98 @@ export function useVoiceTeacher({
       }
 
       setLoading(true);
-      const data = await load(stepId, target);
+      const line = load(stepId, target);
+      await line.until(() => line.done || line.text !== "");
       if (token !== tokenRef.current) return "stopped";
-      setLoading(false);
-      if (!data) {
-        addMessage({ role: "teacher", text: "I couldn’t explain this step aloud, so it runs without me.", error: true });
-        cue();
-        return "done";
-      }
-      const audio = playBase64(data.audio);
-      const unmeasure = await measureAudio(audio);
-      if (token !== tokenRef.current) {
-        unmeasure();
-        return "stopped";
-      }
       // A question came first: answer it before explaining.
       await waitForTurn();
-      if (token !== tokenRef.current) {
-        unmeasure();
-        return "stopped";
-      }
+      if (token !== tokenRef.current) return "stopped";
       // Muted meanwhile: act without speaking.
       if (!enabledRef.current) {
-        unmeasure();
+        setLoading(false);
         cue();
         return "done";
       }
 
-      const messageId = addMessage({ role: "teacher", text: data.text, words: data.words, spoken: data.spoken });
+      const messageId = line.text ? addMessage({ role: "teacher", text: line.text, ...line.timed() }) : null;
       setActiveId(messageId);
       setWordIndex(-1);
-      audioRef.current = audio;
-      const cueAt = target && data.spoken ? data.words[data.spoken.end]?.end : undefined;
-      const heard = followSentences(audio, data.text, data.words);
+      /** The sentences that have been said to the end. */
+      let said = 0;
+      const offChange = line.onChange(() => {
+        if (messageId !== null) updateMessage(messageId, { text: line.text, ...line.timed() });
+        // The timing came after the name was already said.
+        if (line.clips.slice(0, said).some((clip) => clip.spoken)) cue();
+      });
 
       return new Promise<SpeakOutcome>((resolve) => {
-        let frame = 0;
+        let settled = false;
+        const playing = playLine(line, {
+          waits: true,
+          onStart: () => {
+            setLoading(false);
+            setNarrating(true);
+            if (!target) cue();
+          },
+          // Follow the audio clock: highlight the word being said, and act on the cue word.
+          onTick: (index, seconds) => {
+            setWordIndex(line.wordAt(index, seconds));
+            const { words, spoken } = line.clips[index];
+            if (words && spoken && seconds >= words[spoken.end].end) cue();
+            if (seconds === Infinity) said = index + 1;
+          },
+        });
         const finish = (outcome: SpeakOutcome) => {
-          cancelAnimationFrame(frame);
-          report(data.audio, heard.end());
-          unmeasure();
-          audio.onended = audio.onerror = null;
+          if (settled) return;
+          settled = true;
+          playing.end();
+          offChange();
           finishRef.current = null;
           muteRef.current = null;
+          setLoading(false);
           setNarrating(false);
           setActiveId((id) => (id === messageId ? null : id));
           resolve(outcome);
         };
-        // Follow the audio clock: highlight the word being said, and act on the cue word.
-        const track = () => {
-          const t = audio.currentTime;
-          let i = -1;
-          while (i + 1 < data.words.length && data.words[i + 1].start <= t) i++;
-          setWordIndex(i);
-          heard.tick();
-          if (cueAt !== undefined && t >= cueAt) cue();
-          frame = requestAnimationFrame(track);
-        };
         finishRef.current = finish;
         muteRef.current = () => {
-          audio.pause();
           cue();
           finish("done");
         };
-        audio.onended = () => {
+        void playing.finished.then(() => {
+          if (settled) return;
+          if (line.clips.length === 0) {
+            addMessage({ role: "teacher", text: "I couldn’t explain this step aloud, so it runs without me.", error: true });
+          }
           cue();
           finish("done");
-        };
-        audio.onerror = () => {
-          cue();
-          finish("done");
-        };
-        setNarrating(true);
-        audio.play().then(
-          () => {
-            if (!target) cue();
-            track();
-          },
-          () => {
-            cue();
-            finish("done");
-          },
-        );
+        });
       });
     },
-    [load, stop, addMessage, waitForTurn, measureAudio, report],
+    [load, stop, addMessage, updateMessage, waitForTurn, playLine],
   );
 
   /** Adds a written line from the teacher, without speaking it (practice prompts and hints). */
   const note = useCallback((text: string) => void addMessage({ role: "teacher", text }), [addMessage]);
 
-  /** Plays a spoken answer to the end, or until it is cut short. */
+  /** Plays an answer to the end, or until it is cut short. */
   const playAnswer = useCallback(
-    async (data: string, text: string) => {
+    async (line: SpeechLine) => {
       endAnswerRef.current?.();
-      const audio = playBase64(data);
-      setAnswering(true);
-      let cancelled = false;
-      // Cut short while the voice is being connected: don't start it.
-      endAnswerRef.current = () => {
-        cancelled = true;
-        endAnswerRef.current = null;
-      };
-      const unmeasure = await measureAudio(audio);
-      if (cancelled || unmountedRef.current) {
-        unmeasure();
-        if (!endAnswerRef.current) setAnswering(false);
-        return;
-      }
-      await new Promise<void>((resolve) => {
-        const heard = followSentences(audio, text);
-        let frame = 0;
-        let settled = false;
-        const follow = () => {
-          heard.tick();
-          frame = requestAnimationFrame(follow);
-        };
-        const done = () => {
-          if (settled) return;
-          settled = true;
-          cancelAnimationFrame(frame);
-          audio.onended = audio.onerror = null;
-          audio.pause();
-          report(data, heard.end());
-          unmeasure();
-          endAnswerRef.current = null;
-          resolve();
-        };
-        audio.onended = done;
-        audio.onerror = done;
-        endAnswerRef.current = done;
-        audio.play().then(follow, done);
+      const playing = playLine(line, {
+        onStart: () => {
+          setThinking(false);
+          setAnswering(true);
+        },
       });
-      if (!endAnswerRef.current) setAnswering(false);
+      endAnswerRef.current = playing.end;
+      await playing.finished;
+      // A newer answer may have taken over.
+      if (endAnswerRef.current !== playing.end) return;
+      endAnswerRef.current = null;
+      setAnswering(false);
     },
-    [measureAudio, report],
+    [playLine],
   );
 
   /**
@@ -495,7 +528,11 @@ export function useVoiceTeacher({
   const say = useCallback(
     async (text: string, audio?: string) => {
       addMessage({ role: "teacher", text });
-      if (audio && enabledRef.current && !unmountedRef.current) await playAnswer(audio, text);
+      if (!audio || !enabledRef.current || unmountedRef.current) return;
+      const line = new SpeechLine();
+      line.apply({ type: "clip", index: 0, text, audio });
+      line.finish();
+      await playAnswer(line);
     },
     [addMessage, playAnswer],
   );
@@ -508,6 +545,7 @@ export function useVoiceTeacher({
     async (raw: string) => {
       const question = raw.trim().replace(/\s+/g, " ");
       if (!question) return;
+      const turn = ++questionRef.current;
       hold();
       endAnswerRef.current?.();
       const history = messagesRef.current
@@ -516,35 +554,38 @@ export function useVoiceTeacher({
         .map(({ role, text }) => ({ role, text: text.slice(0, 1500) }));
       addMessage({ role: "you", text: question });
       setThinking(true);
+      const line = openSpeech(
+        "/api/voice/ask",
+        {
+          guideId,
+          stepIndex: stepIndexRef.current ?? undefined,
+          question,
+          history,
+          speak: enabledRef.current,
+          speed: speedRef.current,
+        },
+        "I couldn’t answer just now.",
+      );
+      // The answer is written in the conversation as it arrives.
+      let messageId: number | null = null;
+      const write = () => {
+        if (!line.text) return;
+        if (messageId === null) messageId = addMessage({ role: "teacher", text: line.text });
+        else updateMessage(messageId, { text: line.text });
+      };
+      const offChange = line.onChange(write);
       try {
-        const res = await fetch("/api/voice/ask", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            guideId,
-            stepIndex: stepIndexRef.current ?? undefined,
-            question,
-            history,
-            speak: enabledRef.current,
-            speed: speedRef.current,
-          }),
-        });
-        if (!res.ok) {
-          addMessage({ role: "teacher", text: await readError(res, "I couldn’t answer just now."), error: true });
-          return;
-        }
-        const body: { answer: string; audio?: string } = await res.json();
-        addMessage({ role: "teacher", text: body.answer });
-        setThinking(false);
-        if (body.audio && enabledRef.current && !unmountedRef.current) await playAnswer(body.audio, body.answer);
-      } catch {
-        addMessage({ role: "teacher", text: "I couldn’t reach the server. Please try again.", error: true });
+        // Muted while it is written: the answer stays silent.
+        const voiced = enabledRef.current && !unmountedRef.current;
+        await Promise.all([line.until(() => line.done), voiced ? playAnswer(line) : undefined]);
+        if (line.error) addMessage({ role: "teacher", text: line.error, error: true });
       } finally {
-        setThinking(false);
+        offChange();
+        if (turn === questionRef.current) setThinking(false);
         release();
       }
     },
-    [guideId, hold, release, addMessage, playAnswer],
+    [guideId, hold, release, addMessage, updateMessage, playAnswer],
   );
 
   /** Starts recording a spoken question; the explanation pauses meanwhile. */

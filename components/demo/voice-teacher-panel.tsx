@@ -21,11 +21,14 @@ export function VoiceTeacherPanel({ teacher, action }: { teacher: VoiceTeacher; 
   const listRef = useRef<HTMLDivElement>(null);
   const moving = status === "speaking" || status === "listening";
 
+  /** Grows while an answer is being written. */
+  const lastText = messages.at(-1)?.text;
+
   // Keep the newest line in view.
   useEffect(() => {
     const list = listRef.current;
     if (list) list.scrollTop = list.scrollHeight;
-  }, [messages.length]);
+  }, [messages.length, lastText]);
 
   function send(event: React.FormEvent) {
     event.preventDefault();
@@ -245,7 +248,7 @@ function VoiceVisual({
 
 function Message({ message, wordIndex }: { message: ChatMessage; wordIndex: number | null }) {
   const isYou = message.role === "you";
-  const { words, spoken } = message;
+  const { words, spoken, rest } = message;
 
   return (
     <div className="flex gap-3">
@@ -275,6 +278,7 @@ function Message({ message, wordIndex }: { message: ChatMessage; wordIndex: numb
                 {w.word}{" "}
               </span>
             ))}
+            {rest && <span className="text-gray-400">{rest}</span>}
           </p>
         ) : (
           <p className={cn("text-[15px] leading-relaxed", message.error ? "text-amber-700" : "text-gray-700")}>

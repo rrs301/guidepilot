@@ -2,7 +2,8 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { getCurrentUser } from "@/lib/auth/session";
 import { getGuideWithSteps } from "@/lib/guides";
-import { ai, getSpeaker, speak, TEXT_MODEL } from "@/lib/voice-ai";
+import { streamSpeech } from "@/lib/speech-stream";
+import { getSpeaker } from "@/lib/voice-ai";
 
 // Answering and speaking take a few seconds.
 export const maxDuration = 60;
@@ -28,7 +29,8 @@ const error = (message: string, status: number) => NextResponse.json({ error: me
 
 /**
  * Answers a learner's question about the guide, in their language, and speaks the answer
- * with cartesia/sonic-3.6 in their voice and speed. Answers { answer, audio? (base64 mp3) }.
+ * with cartesia/sonic-3.6 in their voice and speed, while it is being written.
+ * Answers a stream of SpeechEvents (see lib/speech-events.ts).
  */
 export async function POST(request: Request) {
   const user = await getCurrentUser();
@@ -52,42 +54,27 @@ export async function POST(request: Request) {
       ? "The demo has not started a step yet."
       : `The demo is on step ${stepIndex + 1}: ${guide.steps[stepIndex].title}.`;
 
-  let answer: string;
-  try {
-    const reply = await ai.chat.completions.create({
-      model: TEXT_MODEL,
-      messages: [
-        {
-          role: "system",
-          content:
-            "You are GuidePilot's friendly voice teacher. A cloud browser is showing the learner how to do a guide, " +
-            "step by step, and you explain it. Answer the learner's question about the guide or what is on screen. " +
-            `Always answer in ${speaker.languageName}, in one to three short spoken sentences, under ${ANSWER_MAX} characters. ` +
-            "Plain spoken words only: no lists, markdown, emoji or links. If you don't know, say so and suggest " +
-            "pressing Take control to try it themselves.\n\n" +
-            `Guide: ${guide.title}\nSteps:\n${stepList || "(no steps)"}\n${where}`,
-        },
-        ...history.map((m) => ({
-          role: m.role === "you" ? ("user" as const) : ("assistant" as const),
-          content: m.text,
-        })),
-        { role: "user", content: question },
-      ],
-    });
-    answer = reply.choices[0]?.message?.content?.trim().replace(/\s+/g, " ").slice(0, ANSWER_MAX) ?? "";
-  } catch (err) {
-    console.error("Failed to answer the question", err);
-    return error("The teacher couldn’t answer just now. Please try again.", 502);
-  }
-  if (!answer) return error("The teacher couldn’t answer just now. Please try again.", 502);
-
-  if (!parsed.data.speak) return NextResponse.json({ answer });
-  try {
-    const audio = await speak(answer, speaker);
-    return NextResponse.json({ answer, audio: audio.toString("base64") });
-  } catch (err) {
-    // The written answer still helps.
-    console.error("Failed to speak the answer", err);
-    return NextResponse.json({ answer });
-  }
+  return streamSpeech({
+    messages: [
+      {
+        role: "system",
+        content:
+          "You are GuidePilot's friendly voice teacher. A cloud browser is showing the learner how to do a guide, " +
+          "step by step, and you explain it. Answer the learner's question about the guide or what is on screen. " +
+          `Always answer in ${speaker.languageName}, in one to three short spoken sentences, under ${ANSWER_MAX} characters. ` +
+          "Plain spoken words only: no lists, markdown, emoji or links. If you don't know, say so and suggest " +
+          "pressing Take control to try it themselves.\n\n" +
+          `Guide: ${guide.title}\nSteps:\n${stepList || "(no steps)"}\n${where}`,
+      },
+      ...history.map((m) => ({
+        role: m.role === "you" ? ("user" as const) : ("assistant" as const),
+        content: m.text,
+      })),
+      { role: "user", content: question },
+    ],
+    maxLength: ANSWER_MAX,
+    speaker: parsed.data.speak ? speaker : null,
+    errorMessage: "The teacher couldn’t answer just now. Please try again.",
+    signal: request.signal,
+  });
 }

@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 import { getCurrentUser } from "@/lib/auth/session";
 import { prepareGuideStep, runGuideStep, watchPracticeStep } from "@/lib/browserbase";
-import { ai, getSpeaker, speak, type Speaker, TEXT_MODEL } from "@/lib/voice-ai";
+import { ai, getSpeaker, QUICK_ANSWER, speak, type Speaker, TEXT_MODEL } from "@/lib/voice-ai";
 
 // A practice request waits up to 20 seconds for the learner's click, then writes and speaks a hint.
 export const maxDuration = 60;
@@ -27,6 +27,7 @@ async function practiceHint(languageName: string, instruction: string, target: s
   try {
     const reply = await ai.chat.completions.create({
       model: TEXT_MODEL,
+      ...QUICK_ANSWER,
       messages: [
         {
           role: "system",

@@ -1,12 +1,20 @@
 import OpenAI, { toFile } from "openai";
 import type { SpeechCreateParams } from "openai/resources/audio/speech";
 import { getVoiceSettings } from "@/lib/settings";
+import type { TimedWord } from "@/lib/speech-events";
 import { isValidSpeed, LANGUAGES } from "@/lib/settings-options";
 import { listVoices, pickVoice } from "@/lib/voices";
 
 // Server only: the AI key must never reach the browser.
 
 export const TEXT_MODEL = process.env.AI_MODEL ?? "openai/gpt-5-mini";
+/**
+ * GPT-5 models think silently before the first word, for 4 to 5 seconds. The teacher's short spoken
+ * lines don't need that, so it is kept to a minimum. Other models don't take this setting.
+ */
+export const QUICK_ANSWER: { reasoning_effort?: "minimal" } = /(^|\/)gpt-5(-mini|-nano)?$/.test(TEXT_MODEL)
+  ? { reasoning_effort: "minimal" }
+  : {};
 const SPEECH_MODEL = "cartesia/sonic-3.6";
 const TRANSCRIBE_MODEL = "cartesia/ink-whisper";
 
@@ -49,8 +57,6 @@ export async function speak(text: string, speaker: Pick<Speaker, "voice" | "lang
   const speech = await ai.audio.speech.create(params);
   return Buffer.from(await speech.arrayBuffer());
 }
-
-export type TimedWord = { word: string; start: number; end: number };
 
 /** Writes down speech with cartesia/ink-whisper, with the time (seconds) of every word. */
 export async function transcribe(
