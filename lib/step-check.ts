@@ -81,16 +81,17 @@ export function pageAddress(url: string) {
   }
 }
 
-const REVIEW_SCHEMA = {
+/** The answer's form. The language is part of each text, since an English page easily pulls it into English. */
+const reviewSchema = (language: string) => ({
   type: "object",
   additionalProperties: false,
   required: ["check", "decision", "title", "instruction", "expectedResult", "action", "element", "value"],
   properties: {
     check: { type: "string", description: "In under 20 words: what the step needs, and whether the page has it." },
     decision: { type: "string", enum: ["keep", "rewrite", "add_before", "skip"] },
-    title: { type: "string", description: "A few words naming the step. Empty for keep and skip." },
-    instruction: { type: "string", description: "One plain browser action. Empty for keep and skip." },
-    expectedResult: { type: "string", description: "What appears after doing it. Empty for keep and skip." },
+    title: { type: "string", description: `A few words in ${language} naming the step. Empty for keep and skip.` },
+    instruction: { type: "string", description: `One plain browser action, written in ${language}. Empty for keep and skip.` },
+    expectedResult: { type: "string", description: `What appears after doing it, in ${language}. Empty for keep and skip.` },
     action: {
       type: "string",
       enum: ["open_address", "click", "type", "type_and_enter", "press_enter", "select", "scroll", "none"],
@@ -99,7 +100,7 @@ const REVIEW_SCHEMA = {
     element: { type: "string", description: "The [id] of the page line it is done to, such as 0-38. Empty if there is none." },
     value: { type: "string", description: "The text to type or the option to select. Otherwise empty." },
   },
-} as const;
+}) as const;
 
 /** What the browser does, and to which line of the page (`element`, an id of its tree). */
 export type Target = { action: "click" | "type" | "type_and_enter" | "press_enter" | "select" | "scroll"; element: string; value: string };
@@ -141,6 +142,7 @@ export async function reviewStep(input: {
   const { guide, step, page, canAdd } = input;
   const at = input.steps.findIndex((s) => s.id === step.id);
   const language = LANGUAGES.find((l) => l.id === guide.language)?.name;
+  const english = !guide.language || guide.language === "en";
   const list = input.steps
     .map((s, i) => `${i + 1}. ${i < at ? "(done) " : i === at ? "(NEXT) " : ""}${s.instruction ?? s.title}${i < at && s.url ? ` [on ${s.url}]` : ""}`)
     .join("\n");
@@ -151,7 +153,7 @@ export async function reviewStep(input: {
       // The short `check` in the answer does the comparing, so most steps don't have to wait long.
       ...QUICK_ANSWER,
       ...(input.careful && "reasoning_effort" in QUICK_ANSWER ? { reasoning_effort: "low" as const } : {}),
-      response_format: { type: "json_schema", json_schema: { name: "step_review", strict: true, schema: REVIEW_SCHEMA } },
+      response_format: { type: "json_schema", json_schema: { name: "step_review", strict: true, schema: reviewSchema(language ?? "the language of the step") } },
       messages: [
         {
           role: "system",
@@ -168,7 +170,7 @@ export async function reviewStep(input: {
               ? "- add_before: something on the page must be done first, or the step can't work, such as closing a dialog that covers the page or opening the menu that holds the step's element. Write only that one action, never the step itself in other words."
               : "",
             "- skip (never for the step that opens the website): the page shows that its result is already there, an earlier step did the same, it only waits, it happens outside the web page, such as opening a downloaded file, or the page has nothing for it, such as details that are already in view. Never swap in a button with another purpose instead. Otherwise, when in doubt, don't skip.",
-            "Rules: one browser action only (open an address, click, type, select or scroll). Use only names that are in the page content, exactly as written there. Write naturally and say what kind of element it is, for example: Click the 'Sign up' button. Say field, not textbox, combobox or searchbox. For a field without a name, say where it is or which text is next to it. Don't pick an element that only might lead there when a direct one is on the page. When a step only asks to look at or read something, write it as scrolling to that part. When typing, give the exact text to type. If the page is already the address a step opens, write that step with the page's real address.",
+            `Rules: one browser action only (open an address, click, type, select or scroll). Use only names that are in the page content, exactly as written there. Write naturally and say what kind of element it is${english ? ", for example: Click the 'Sign up' button" : ""}. Say field, not textbox, combobox or searchbox. For a field without a name, say where it is or which text is next to it. Don't pick an element that only might lead there when a direct one is on the page. When a step only asks to look at or read something, write it as scrolling to that part. When typing, give the exact text to type. If the page is already the address a step opens, write that step with the page's real address.`,
             "The browser's own buttons, such as back, reload, tabs and the address bar, are not on the page and can't be clicked. Write such a step as opening the full address, starting with https://, instead: for going back, the address of the page it returns to.",
             "Then give the action, element and value for the final instruction. The element is the [id] of the line it is done to: the field for typing, the button or link itself for clicking. Leave the element empty when no line fits.",
             "Never write a real password, card number or personal detail; tell the learner to enter their own.",
@@ -193,6 +195,10 @@ export async function reviewStep(input: {
               : "",
             `Open page: ${page.title} (${page.url})`,
             `Page content:\n${page.content}`,
+            // Last, because an English page easily pulls the answer into English.
+            language && !english
+              ? `Write title, instruction and expectedResult in ${language}, whatever the language of the page. Only names from the page stay as they are.`
+              : "",
           ]
             .filter(Boolean)
             .join("\n\n"),
